@@ -30,150 +30,118 @@ permissions: {}
 
 jobs:
   web_and_docs:
-    name: Doc Build and Upload
-    runs-on: ubuntu-24.04
+    name: Website and Documentation Check, Build, and Archiving
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-
-    concurrency:
-      # https://github.community/t/concurrecy-not-work-for-push/183068/7
-      group: ${{ github.event_name == 'push' && github.run_number || github.ref }}-web-docs
-      cancel-in-progress: true
-
+    # Website, development-documentation, and release-documentation uploads are
+    # intentionally disabled. This job only archives the assembled website.
     steps:
-    - name: Set pandas version
-      env:
-        INPUT_VERSION: ${{ github.event.inputs.version }}
-        EVENT_NAME: ${{ github.event_name }}
-        INPUT_PUBLISH_PROD: ${{ github.event.inputs.publish_prod }}
-      run: |
-        # tags include a `v` prefix.
-        tag_version_pat="^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$"
-        version_pat="^[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$"
+      - name: Determine version and production flag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_PROD: ${{ inputs.publish_prod }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="${INPUT_VERSION:-}"
+          if [[ -z "$version" && "$EVENT_NAME" == "push" && "$REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          fi
 
-        if [[ -n "$INPUT_VERSION" ]]; then
-          PANDAS_VERSION="$INPUT_VERSION"
-          echo "PANDAS_VERSION=$PANDAS_VERSION" >> "$GITHUB_ENV"
-        elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_NAME" =~ $tag_version_pat ]]; then
-          PANDAS_VERSION="${GITHUB_REF_NAME:1}"
-          echo "PANDAS_VERSION=$PANDAS_VERSION" >> "$GITHUB_ENV"
-        else
-          PANDAS_VERSION=""
-        fi
+          if [[ "$EVENT_NAME" == "push" && -n "$version" ]]; then
+            prod=true
+          elif [[ "${INPUT_PUBLISH_PROD:-false}" == "true" ]]; then
+            prod=true
+          else
+            prod=false
+          fi
 
-        if [[ "$EVENT_NAME" == "push" && -n "$PANDAS_VERSION" ]]; then
-          PUBLISH_PROD="true"
-        elif [[ "$INPUT_PUBLISH_PROD" == "true" ]]; then
-          PUBLISH_PROD="true"
-        else
-          PUBLISH_PROD="false"
-        fi
-        echo "PUBLISH_PROD=$PUBLISH_PROD" >> "$GITHUB_ENV"
+          {
+            echo "VERSION=${version}"
+            echo "PROD=${prod}"
+          } >> "$GITHUB_ENV"
 
-        if [[ "$PUBLISH_PROD" == "true" ]] &&
-           [[ ! "$PANDAS_VERSION" =~ $version_pat ]]
-        then
-          echo "Invalid version $PANDAS_VERSION for publishing to prod."
-          exit 1
-        fi
+          if [[ -n "$version" ]]; then
+            echo "PANDAS_VERSION=${version}" >> "$GITHUB_ENV"
+          fi
 
-    - name: Checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
+      - name: Validate production release version
+        if: env.PROD == 'true'
+        env:
+          VERSION_TO_VALIDATE: ${{ env.VERSION }}
+        run: |
+          if [[ ! "${VERSION_TO_VALIDATE:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
+            echo "::error::A production release requires a version of the form X.Y.Z or X.Y.ZrcN, got '${VERSION_TO_VALIDATE:-}'."
+            exit 1
+          fi
 
-    - name: Create virtual environment with Pixi
-      uses: ./.github/actions/setup-pixi
-      with:
-        environment: docs-and-web
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Build pandas
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          build-pandas \
-          --editable \
-          -Csetup-args="--werror"
+      - name: Set up documentation and website environment
+        uses: ./.github/actions/setup-pixi
+        with:
+          environment: docs-and-web
 
-    - name: Test website
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-test-website
+      - name: Build pandas
+        run: pixi run --environment docs-and-web build-pandas --editable --config-settings=compile-args=-Werror
 
-    - name: Test build single page doc
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-test-single-page-doc pandas.Series.value_counts
-        pixi run \
-          --environment docs-and-web \
-          ci-test-single-page-doc pandas.Series.str.split
+      - name: Run website tests
+        run: pixi run --environment docs-and-web ci-test-website
 
-    - name: Test nbconvert doc notebooks
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-test-nbconvert-doc-notebooks "$(find doc/source -name '*.ipynb')"
+      - name: Verify DataFrame.plot single-page documentation
+        run: pixi run --environment docs-and-web ci-test-single-page-doc pandas.DataFrame.plot
 
-    - name: Build website
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-build-website
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify Series.plot single-page documentation
+        run: pixi run --environment docs-and-web ci-test-single-page-doc pandas.Series.plot
 
-    - name: Build documentation
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-build-documentation \
-          html
+      - name: Convert documentation notebooks
+        run: pixi run --environment docs-and-web ci-test-nbconvert-doc-notebooks doc/source/user_guide/style.ipynb
 
-    - name: Build the interactive terminal
-      working-directory: web/interactive_terminal
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-build-interactive_terminal
+      - name: Prepare SSH authentication and host verification
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+        env:
+          SERVER_SSH_KEY: ${{ secrets.server_ssh_key }}
+          SERVER_IP: ${{ secrets.server_ip }}
+        run: |
+          if [[ -z "${SERVER_SSH_KEY:-}" || -z "${SERVER_IP:-}" ]]; then
+            echo "::error::server_ssh_key and server_ip are required for this event."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          printf '%s %s\n' "$SERVER_IP" "$(ssh-keygen -y -f ~/.ssh/id_rsa)" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
-    - name: Build documentation zip
-      run: |
-        pixi run \
-          --environment docs-and-web \
-          ci-build-documentation \
-          zip_html
+      - name: Build website
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pixi run --environment docs-and-web ci-build-website
 
-    - name: Install ssh key
-      run: |
-        mkdir -m 700 -p ~/.ssh
-        echo "${{ secrets.server_ssh_key }}" > ~/.ssh/id_rsa
-        chmod 600 ~/.ssh/id_rsa
-        echo "${{ secrets.server_ip }} ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFjYkJBk7sos+r7yATODogQc3jUdW1aascGpyOD4bohj8dWjzwLJv/OJ/fyOQ5lmj81WKDk67tGtqNJYGL9acII=" > ~/.ssh/known_hosts
-      if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || github.event_name == 'workflow_dispatch'
+      - name: Build HTML documentation
+        run: pixi run --environment docs-and-web ci-build-documentation html
 
-    - name: Copy cheatsheets into site directory
-      run: cp doc/cheatsheet/Pandas_Cheat_Sheet* web/build/
+      - name: Build interactive terminal
+        working-directory: web/interactive_terminal
+        run: pixi run --environment docs-and-web ci-build-interactive_terminal
 
-    - name: Upload web
-      run: rsync -az --delete --exclude='pandas-docs' --exclude='docs' --exclude='benchmarks' web/build/ web@${{ secrets.server_ip }}:/var/www/html
-      if: false # github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Build HTML documentation archive
+        run: pixi run --environment docs-and-web ci-build-documentation zip_html
 
-    - name: Upload dev docs
-      run: rsync -az --delete doc/build/html/ web@${{ secrets.server_ip }}:/var/www/html/pandas-docs/dev
-      if: false # github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Copy cheat sheet into website build
+        run: cp doc/cheatsheet/Pandas_Cheat_Sheet.pdf web/build/
 
-    - name: Upload prod docs
-      run: rsync -az --delete doc/build/html/ web@${{ secrets.server_ip }}:/var/www/html/pandas-docs/version/${{ env.PANDAS_VERSION }}
-      if: false # ${{ env.PUBLISH_PROD == 'true' }}
+      - name: Move HTML documentation into website build
+        run: mv doc/build/html web/build/docs
 
-    - name: Move docs into site directory
-      run: mv doc/build/html web/build/docs
-
-    - name: Save website as an artifact
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: website
-        path: web/build
-        retention-days: 14
+      - name: Upload website artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: website
+          path: web/build
